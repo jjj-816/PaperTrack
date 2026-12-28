@@ -9,5 +9,3 @@ if ($LASTEXITCODE) {throw "Frontend build failed"}
 cargo build --locked --release --manifest-path src-tauri/Cargo.toml
 if ($LASTEXITCODE) {throw "Native build failed"}
 Copy-Item -LiteralPath .build/target/release/papertrack.exe -Destination PaperTrack.exe
-
-if (!(Test-Path -LiteralPath "大论文")) { New-Item -ItemType Directory -Path "大论文" | Out-Null }

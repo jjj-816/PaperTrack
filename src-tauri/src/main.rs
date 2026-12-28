@@ -6,6 +6,7 @@ use regex::Regex;
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
     collections::HashMap,
     fs::{self, File, OpenOptions},
@@ -15,16 +16,8 @@ use std::{
     sync::{Mutex, OnceLock},
 };
 use tauri::Manager;
+static DIRTY: AtomicBool = AtomicBool::new(false);
 const FULL: &str = "汇总论文";
-const CH: [&str; 7] = [
-    "第一章",
-    "第二章",
-    "第三章",
-    "第四章",
-    "第五章",
-    "第六章",
-    "参考文献",
-];
 #[derive(Clone, Serialize, Deserialize, Default, Debug)]
 struct Asset {
     path: String,
@@ -59,7 +52,7 @@ struct Library {
     dirty: bool,
 }
 struct Store {
-    base: PathBuf,
+    state: PathBuf,
     root: PathBuf,
     db: Connection,
     lib: Library,
@@ -100,7 +93,15 @@ fn check(root: &Path, s: &str) -> Result<PathBuf> {
     );
     let mut p = root.to_owned();
     for c in Path::new(s).components() {
-        ensure!(matches!(c, Component::Normal(_)), "路径越界");
+        ensure!(
+            matches!(c, Component::Normal(_))
+                && !c
+                    .as_os_str()
+                    .to_string_lossy()
+                    .trim_end_matches(['.', ' '])
+                    .eq_ignore_ascii_case(".papertrack"),
+            "路径越界"
+        );
         p.push(c);
         if p.try_exists()? {
             safe(&p)?
@@ -179,22 +180,48 @@ fn stem(p: &str) -> String {
     .replace(s, "")
     .to_string()
 }
+fn chapter_number(n: usize) -> String {
+    let digits = ["", "一", "二", "三", "四", "五", "六", "七", "八", "九"];
+    let label = match n {
+        1..=9 => digits[n].to_string(),
+        10..=99 => format!(
+            "{}十{}",
+            if n < 20 { "" } else { digits[n / 10] },
+            digits[n % 10]
+        ),
+        _ => n.to_string(),
+    };
+    format!("第{label}章")
+}
 fn classify(p: &str) -> (String, String, String) {
     static FIG: OnceLock<Regex> = OnceLock::new();
     static VER: OnceLock<Regex> = OnceLock::new();
     let f = filename(p);
-    let mut ch = CH
-        .iter()
-        .find(|c| p.contains(**c))
-        .copied()
-        .unwrap_or("")
-        .to_string();
+    static CHAPTER: OnceLock<Regex> = OnceLock::new();
+    let mut ch = rx(
+        &CHAPTER,
+        r"第[零〇一二三四五六七八九十百千两0-9]+章|参考文献",
+    )
+    .find(p)
+    .map(|m| m.as_str().to_string())
+    .unwrap_or_default();
+    let path: Vec<_> = p.split('/').collect();
+    if path.len() > 2
+        && matches!(path[0], "02 论文章节" | "03 论文插图")
+        && !matches!(path[1], "其他" | "其他文档")
+    {
+        ch = path[1].to_owned();
+    }
     let mut name = rx(&VER, r"(?i)([_ -]+v\d+| *- *副本.*)$")
         .replace(&stem(p), "")
         .to_string();
     let kind = if figure(p) {
-        if let Some(m) = rx(&FIG, r"(?i)^(?:图|fig)\s*([1-6])[._-](\d+)").captures(f) {
-            ch = CH[m[1].parse::<usize>().unwrap() - 1].into();
+        if let Some(m) = rx(&FIG, r"(?i)^(?:图|fig)\s*([1-9][0-9]*)[._-](\d+)").captures(f) {
+            if ch.is_empty() {
+                if let Ok(n) = m[1].parse::<usize>() {
+                    ch = chapter_number(n)
+                }
+            }
             name = format!("图{}.{}", &m[1], &m[2]);
         }
         "fig"
@@ -355,11 +382,11 @@ fn clean(s: &str) -> Result<String> {
     Ok(s.into())
 }
 fn folder(kind: &str, ch: &str, name: &str) -> String {
-    let c = if CH.contains(&ch) { ch } else { "其他" };
+    let c = if clean(ch).is_ok() { ch } else { "其他" };
     match kind {
         "fig" => format!("03 论文插图/{c}"),
         "full" => "01 汇总论文".into(),
-        _ if name == ch && CH.contains(&ch) => format!("02 论文章节/{ch}"),
+        _ if name == ch && clean(ch).is_ok() => format!("02 论文章节/{ch}"),
         _ => "02 论文章节/其他文档".into(),
     }
 }
@@ -387,7 +414,48 @@ struct Change {
     dst: PathBuf,
     moving: bool,
 }
+// MoveFileW fails if a destination appears during a race, unlike fs::rename.
+fn move_new(src: &Path, dst: &Path) -> Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    let wide = |p: &Path| {
+        p.as_os_str()
+            .encode_wide()
+            .chain(Some(0))
+            .collect::<Vec<_>>()
+    };
+    let (a, b) = (wide(src), wide(dst));
+    if unsafe { windows_sys::Win32::Storage::FileSystem::MoveFileW(a.as_ptr(), b.as_ptr()) } == 0 {
+        return Err(std::io::Error::last_os_error()).context("未能移动，文件被占用或目标已存在");
+    }
+    Ok(())
+}
+// The move journal and version snapshot are committed in the same SQLite transaction.
+fn recover_moves(db: &Connection, root: &Path) -> Result<()> {
+    let mut stmt = db.prepare("SELECT src,dst,identity FROM moves ORDER BY rowid DESC")?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+        ))
+    })?;
+    for row in rows {
+        let (src, dst, id) = row?;
+        let (src, dst) = (check(root, &src)?, check(root, &dst)?);
+        if !src.try_exists()? {
+            ensure!(
+                !id.is_empty() && identity(&dst) == id,
+                "中断恢复需要人工检查：{}",
+                dst.display()
+            );
+            move_new(&dst, &src)?;
+        }
+    }
+    db.execute("DELETE FROM moves", [])?;
+    Ok(())
+}
 fn transfer(
+    db: &Connection,
     root: &Path,
     src: &Path,
     rel: &str,
@@ -399,14 +467,24 @@ fn transfer(
     ensure!(!dst.try_exists()?, "目标文件已存在，未覆盖：{}", rel);
     fs::create_dir_all(dst.parent().unwrap())?;
     if moving {
-        // Windows hard links retain file identity, and creation cannot overwrite another file.
-        fs::hard_link(src, &dst).context("文件被占用或磁盘不支持安全移动")?;
-        if let Err(e) = fs::remove_file(src) {
-            let _ = fs::remove_file(&dst);
-            return Err(e.into());
-        }
+        let key = identity(src);
+        ensure!(!key.is_empty(), "无法确认文件身份，请检查硬链接或占用");
+        db.execute(
+            "INSERT INTO moves VALUES(?1,?2,?3)",
+            [text(src.strip_prefix(root)?), rel.to_string(), key],
+        )?;
+        move_new(src, &dst)?;
     } else {
-        copy_new(src, &dst)?
+        let temp = dst.with_file_name(format!(
+            "~papertrack-{}-{}.part",
+            std::process::id(),
+            Local::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        copy_new(src, &temp)?;
+        if let Err(e) = move_new(&temp, &dst) {
+            let _ = fs::remove_file(&temp);
+            return Err(e);
+        }
     }
     log.push(Change {
         src: src.into(),
@@ -418,7 +496,8 @@ fn transfer(
 fn rollback(log: Vec<Change>) -> Result<()> {
     for x in log.into_iter().rev() {
         if x.moving {
-            fs::hard_link(&x.dst, &x.src)?
+            move_new(&x.dst, &x.src)?;
+            continue;
         }
         fs::remove_file(x.dst)?
     }
@@ -439,11 +518,21 @@ fn launch(p: &Path, show: bool) -> Result<()> {
     Ok(())
 }
 impl Store {
-    fn open(base: PathBuf) -> Result<Self> {
-        let root = base.join("大论文");
-        ensure!(root.is_dir(), "请将 PaperTrack.exe 放在大论文文件夹旁");
+    fn open(root: PathBuf) -> Result<Self> {
+        ensure!(root.is_dir(), "找不到项目目录，请选择已有目录");
         safe(&root)?;
-        let state = base.join(".papertrack");
+        ensure!(
+            root.parent().is_some() && root.is_absolute(),
+            "请使用独立的本地项目文件夹"
+        );
+        ensure!(
+            !root.components().any(|c| c
+                .as_os_str()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(".papertrack")),
+            "不能将备份或元数据目录用作工作区"
+        );
+        let state = root.join(".papertrack");
         fs::create_dir_all(&state)?;
         safe(&state)?;
         let lock = OpenOptions::new()
@@ -454,6 +543,8 @@ impl Store {
             .context("已有窗口运行或目录不可写")?;
         let db = Connection::open(state.join("papertrack.db"))?;
         db.execute_batch("PRAGMA synchronous=FULL;CREATE TABLE IF NOT EXISTS library(id INTEGER PRIMARY KEY, data TEXT NOT NULL);")?;
+        db.execute_batch("CREATE TABLE IF NOT EXISTS moves(src TEXT,dst TEXT,identity TEXT);")?;
+        recover_moves(&db, &root)?;
         let raw: Option<String> = db
             .query_row("SELECT data FROM library WHERE id=1", [], |r| r.get(0))
             .optional()?;
@@ -463,7 +554,7 @@ impl Store {
         };
         lib.scan(&root)?;
         let s = Self {
-            base,
+            state,
             root,
             db,
             lib,
@@ -473,14 +564,17 @@ impl Store {
         Ok(s)
     }
     fn save(&self) -> Result<()> {
-        self.db.execute(
+        let tx = self.db.unchecked_transaction()?;
+        tx.execute(
             "INSERT OR REPLACE INTO library VALUES (1,?1)",
             [serde_json::to_string(&self.lib)?],
         )?;
+        tx.execute("DELETE FROM moves", [])?;
+        tx.commit()?;
         Ok(())
     }
     fn backup(&self, restore: Option<&str>) -> Result<String> {
-        let backups = self.base.join(".papertrack/backups");
+        let backups = self.state.join("backups");
         fs::create_dir_all(&backups)?;
         safe(&backups)?;
         let stamp = Local::now().format("%Y%m%d-%H%M%S-%3f").to_string();
@@ -492,18 +586,39 @@ impl Store {
             let src = backups.join(id);
             safe(&src)?;
             ensure!(src.join("完成").is_file(), "备份不完整");
-            (src, self.base.join(format!("恢复副本-{stamp}")))
+            (
+                src,
+                self.root
+                    .parent()
+                    .context("无法定位父目录")?
+                    .join(format!("PaperTrack-Restored-{stamp}")),
+            )
         } else {
-            (self.base.clone(), backups.join(stamp))
+            (self.root.clone(), backups.join(stamp))
         };
         fs::create_dir(&target)?;
-        let from = source.join("大论文");
-        let to = target.join("大论文");
-        fs::create_dir(&to)?;
+        let from = if restore.is_some() {
+            source.join("files")
+        } else {
+            source.clone()
+        };
+        let to = if restore.is_some() {
+            target.clone()
+        } else {
+            let dir = target.join("files");
+            fs::create_dir(&dir)?;
+            dir
+        };
         fn tree(src: &Path, dst: &Path) -> Result<()> {
             safe(src)?;
             for e in fs::read_dir(src)? {
                 let f = e?;
+                if f.file_name()
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(".papertrack")
+                {
+                    continue;
+                }
                 let p = f.path();
                 safe(&p)?;
                 let q = dst.join(f.file_name());
@@ -526,7 +641,6 @@ impl Store {
         let db = state.join("papertrack.db");
         if restore.is_some() {
             copy_new(&source.join(".papertrack/papertrack.db"), &db)?;
-            copy_new(&std::env::current_exe()?, &target.join("PaperTrack.exe"))?
         } else {
             self.db.backup(rusqlite::DatabaseName::Main, &db, None)?;
             fs::write(target.join("完成"), b"OK")?
@@ -535,7 +649,7 @@ impl Store {
     }
     fn state(&self) -> Value {
         let mut backups = vec![];
-        if let Ok(d) = fs::read_dir(self.base.join(".papertrack/backups")) {
+        if let Ok(d) = fs::read_dir(self.state.join("backups")) {
             for e in d.flatten() {
                 if e.path().join("完成").is_file() {
                     backups.push(e.file_name().to_string_lossy().to_string())
@@ -596,6 +710,12 @@ impl Store {
             }
             return Ok(Value::Null);
         }
+        ensure!(
+            self.db
+                .query_row("SELECT COUNT(*) FROM moves", [], |r| r.get::<_, i64>(0))?
+                == 0,
+            "待恢复移动，请重启应用"
+        );
         let prev = self.lib.clone();
         let mut log = vec![];
         let res = self.change(a, inputs, &mut log).and_then(|x| {
@@ -604,7 +724,8 @@ impl Store {
         });
         if res.is_err() {
             self.lib = prev;
-            rollback(log).context("部分操作未能回退，请检查目录")?
+            rollback(log).context("部分操作未能回退，请检查目录")?;
+            self.db.execute("DELETE FROM moves", [])?;
         }
         res
     }
@@ -659,7 +780,7 @@ impl Store {
                             f.key.is_empty() || identity(&path) == f.key,
                             "文件已变动，请重新扫描后再归档"
                         );
-                        let mut new = transfer(root, &path, &target, true, log)?;
+                        let mut new = transfer(&self.db, root, &path, &target, true, log)?;
                         if v.preferred == f.path {
                             v.preferred = target
                         }
@@ -702,7 +823,11 @@ impl Store {
                     } else {
                         clean(s("name"))?
                     };
-                    v.chapter = s("chapter").into()
+                    v.chapter = match v.kind.as_str() {
+                        "fig" if !s("chapter").trim().is_empty() => clean(s("chapter"))?,
+                        "doc" => v.name.clone(),
+                        _ => String::new(),
+                    }
                 }
                 if op != "confirm" {
                     ensure!(
@@ -726,7 +851,8 @@ impl Store {
                             folder(&v.kind, &v.chapter, &v.name)
                         };
                         let target = format!("{dir}/{fname}");
-                        v.files.push(transfer(root, &p, &target, false, log)?);
+                        v.files
+                            .push(transfer(&self.db, root, &p, &target, false, log)?);
                     }
                 }
                 ensure!(
@@ -769,6 +895,15 @@ impl Store {
                             .context("无效文件")?;
                         v.preferred = f.path.clone()
                     }
+                    "chapter" => {
+                        let name = lib.versions[i].name.clone();
+                        let chapter = clean(s("chapter"))?;
+                        for v in &mut lib.versions {
+                            if v.kind == "fig" && v.name == name {
+                                v.chapter = chapter.clone();
+                            }
+                        }
+                    }
                     "rename" => {
                         let old = lib.versions[i].clone();
                         let name = clean(s("name"))?;
@@ -777,6 +912,9 @@ impl Store {
                             "名称已存在或无法修改"
                         );
                         for v in &mut lib.versions {
+                            if old.kind == "doc" && v.chapter == old.name {
+                                v.chapter = name.clone();
+                            }
                             if v.kind == old.kind && v.name == old.name {
                                 v.name = name.clone()
                             }
@@ -810,7 +948,7 @@ impl Store {
                             if v.preferred == f.path {
                                 v.preferred = target.clone()
                             }
-                            *f = transfer(root, &src, &target, false, log)?;
+                            *f = transfer(&self.db, root, &src, &target, false, log)?;
                         }
                         let j = lib.push(v);
                         lib.adopt(j)?;
@@ -847,10 +985,38 @@ async fn api(app: tauri::AppHandle, a: Value) -> Result<Value, String> {
                 return Ok(Value::Null);
             }
         }
+        let picked = if a["op"] == "switch" {
+            match rfd::FileDialog::new()
+                .set_title("选择专用的论文目录")
+                .pick_folder()
+            {
+                Some(p) => Some(p),
+                None => return Ok(Value::Null),
+            }
+        } else {
+            None
+        };
         let state = app.state::<Shared>();
         let mut store = state.lock().map_err(|_| anyhow::anyhow!("数据库忙"))?;
+        if let Some(p) = picked {
+            if p == store.root {
+                return Ok(json!(true));
+            }
+            ensure!(
+                !p.starts_with(&store.root) && !store.root.starts_with(&p),
+                "请选择互不嵌套的独立目录"
+            );
+            let fresh = Store::open(p.clone())?;
+            let watcher = listen(&p)?;
+            remember(&p)?;
+            *store = fresh;
+            *app.state::<Mutex<notify::RecommendedWatcher>>()
+                .lock()
+                .unwrap() = watcher;
+            return Ok(json!(true));
+        }
         if a["op"] == "poll" {
-            if !store.lib.dirty || store.lib.no_watch {
+            if store.lib.no_watch || !(DIRTY.swap(false, Ordering::AcqRel) || store.lib.dirty) {
                 return Ok(Value::Null);
             }
             store.lib.dirty = false;
@@ -884,27 +1050,61 @@ async fn preview(
     .map_err(|e| e.to_string())?
     .map_err(|e| e.to_string())
 }
+fn remember(root: &Path) -> Result<()> {
+    let db = Connection::open(std::env::current_exe()?.with_file_name("PaperTrack.settings.db"))?;
+    db.execute_batch("CREATE TABLE IF NOT EXISTS settings(id INTEGER PRIMARY KEY,path TEXT)")?;
+    db.execute("REPLACE INTO settings VALUES(1,?1)", [text(root)])?;
+    Ok(())
+}
+fn start_dir() -> Result<PathBuf> {
+    let exe = std::env::current_exe()?;
+    let pref = exe.with_file_name("PaperTrack.settings.db");
+    if pref.exists() {
+        let db = Connection::open(pref)?;
+        let p = PathBuf::from(
+            db.query_row("SELECT path FROM settings WHERE id=1", [], |r| {
+                r.get::<_, String>(0)
+            })?,
+        );
+        if p.is_dir() {
+            return Ok(p);
+        }
+        let p = rfd::FileDialog::new()
+            .set_title("原目录不可用，请选择项目文件夹")
+            .pick_folder()
+            .context("已取消选择")?;
+        remember(&p)?;
+        return Ok(p);
+    }
+    let dir = exe.with_file_name("PaperTrack Library");
+    fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+fn listen(root: &Path) -> Result<notify::RecommendedWatcher> {
+    let watched = root.to_path_buf();
+    let mut w = notify::recommended_watcher(move |ev: notify::Result<notify::Event>| {
+        if let Ok(e) = ev {
+            if e.kind.is_access()
+                || (!e.paths.is_empty()
+                    && e.paths
+                        .iter()
+                        .all(|p| p.starts_with(watched.join(".papertrack"))))
+            {
+                return;
+            }
+        }
+        DIRTY.store(true, Ordering::Release);
+    })?;
+    w.watch(root, notify::RecursiveMode::Recursive)?;
+    Ok(w)
+}
 fn boot() -> Result<()> {
-    let base = std::env::current_exe()?.parent().unwrap().to_owned();
-    let store = Store::open(base)?;
+    let store = Store::open(start_dir()?)?;
     let root = store.root.clone();
     tauri::Builder::default()
         .manage(Mutex::new(store))
         .setup(move |app| {
-            let handle = app.handle().clone();
-            let mut watcher =
-                notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-                    if let Ok(e) = event {
-                        if e.kind.is_access() {
-                            return;
-                        }
-                    }
-                    if let Ok(mut s) = handle.state::<Shared>().lock() {
-                        s.lib.dirty = true;
-                    }
-                })?;
-            watcher.watch(&root, notify::RecursiveMode::Recursive)?;
-            app.manage(watcher);
+            app.manage(Mutex::new(listen(&root)?));
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![api, preview])
@@ -922,6 +1122,70 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn custom_chapters() {
+        assert_eq!(classify("03 论文插图/图12.4.svg").2, "第十二章");
+        assert_eq!(classify("02 论文章节/附录 A/示例.docx").1, "附录 A");
+        assert_eq!(classify("03 论文插图/附录 A/图22.1.png").2, "附录 A");
+        assert_eq!(classify("第九十九章_V1.md").1, "第九十九章");
+    }
+    #[test]
+    fn interrupted_move_and_locked_copy() -> Result<()> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join(".build")
+            .join(format!(
+                "recovery-{}-{}",
+                std::process::id(),
+                Local::now().timestamp_millis()
+            ));
+        fs::create_dir_all(&root)?;
+        let src = root.join("example.md");
+        fs::write(&src, b"synthetic")?;
+        let s = Store::open(root.clone())?;
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&src)?;
+        assert!(copy_new(&src, &root.join("copy.md")).is_err());
+        assert!(!root.join("copy.md").exists());
+        drop(lock);
+        transfer(&s.db, &root, &src, "90 归档文档/test.md", true, &mut vec![])?;
+        drop(s);
+        assert!(!src.exists());
+        let s = Store::open(root.clone())?;
+        assert_eq!(fs::read(src)?, b"synthetic");
+        assert_eq!(s.lib.versions.len(), 1);
+        assert!(s.lib.versions[0].current);
+        Ok(())
+    }
+    #[test]
+    fn independent_libraries() -> Result<()> {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join(".build")
+            .join(format!(
+                "libraries-{}-{}",
+                std::process::id(),
+                Local::now().timestamp_millis()
+            ));
+        for name in ["east", "west"] {
+            let root = base.join(name);
+            fs::create_dir_all(&root)?;
+            fs::write(root.join("test.md"), name)?;
+            let mut store = Store::open(root.clone())?;
+            assert_eq!(store.lib.versions.len(), 1);
+            assert!(store.lib.versions[0].note.is_empty());
+            store.run(&json!({"op":"note","id":1,"note":name}), vec![])?;
+            assert!(Store::open(root.clone()).is_err());
+            assert!(check(&root, ".papertrack/papertrack.db").is_err());
+        }
+        assert_eq!(Store::open(base.join("east"))?.lib.versions[0].note, "east");
+        Ok(())
+    }
     #[test]
     fn isolated_roundtrip() -> Result<()> {
         let base = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -946,7 +1210,7 @@ mod tests {
             fs::create_dir_all(file.parent().unwrap())?;
             fs::write(file, b"synthetic file for version tracking tests")?;
         }
-        let mut s = Store::open(base.clone())?;
+        let mut s = Store::open(root.clone())?;
         let fig = s
             .lib
             .versions
@@ -1015,7 +1279,7 @@ mod tests {
         let other = Store::open(PathBuf::from(restored))?;
         assert!(other.lib.versions.iter().any(|v| v.note == "保留"));
         drop(s);
-        let s = Store::open(base)?;
+        let s = Store::open(root)?;
         assert_eq!(s.lib.versions[s.lib.idx(doc.id)?].note, "保留");
         Ok(())
     }
