@@ -1,0 +1,27 @@
+# Default-deny: only application sources and build metadata are tracked.
+/*
+!/.gitignore
+!/README.md
+!/build.ps1
+!/index.html
+!/package.json
+!/package-lock.json
+!/tsconfig.json
+!/vite.config.ts
+!/src/
+/src/*
+!/src/*.vue
+!/src/*.ts
+!/src/*.css
+!/src-tauri/
+/src-tauri/*
+!/src-tauri/Cargo.toml
+!/src-tauri/Cargo.lock
+!/src-tauri/build.rs
+!/src-tauri/tauri.conf.json
+!/src-tauri/src/
+/src-tauri/src/*
+!/src-tauri/src/*.rs
+!/src-tauri/icons/
+/src-tauri/icons/*
+!/src-tauri/icons/icon.ico
